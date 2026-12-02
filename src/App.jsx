@@ -278,7 +278,12 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
     const includedAccounts = accountRows.filter((account) => account.active && account.includeInNetWorth);
     const positiveAccounts = includedAccounts.filter((account) => account.balance >= 0).reduce((sum, account) => sum + account.balance, 0);
     const liabilities = includedAccounts.filter((account) => account.balance < 0).reduce((sum, account) => sum + Math.abs(account.balance), 0);
-    const investments = assets.filter((asset) => asset.type === "investment").reduce((sum, asset) => sum + Number(asset.amount), 0);
+    const latest = latestInvestmentSnapshotForDefaults;
+    const investments = latest
+      ? (latest.evaldas == null && latest.rima == null
+        ? Number(latest.value || 0)
+        : Number(latest.evaldas || 0) + Number(latest.rima || 0))
+      : 0;
     const deposits = assets.filter((asset) => asset.type === "deposit").reduce((sum, asset) => sum + Number(asset.amount), 0);
     const otherAssets = assets.filter((asset) => !["investment", "deposit"].includes(asset.type)).reduce((sum, asset) => sum + Number(asset.amount), 0);
     const netWorth = positiveAccounts + deposits + investments + otherAssets - liabilities;
@@ -306,7 +311,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
     ].filter((item) => item.value > 0);
 
     return { netWorth, positiveAccounts, deposits, investments, otherAssets, liabilities, history, breakdown };
-  }, [accountRows, assets, netWorthHistory, selectedYear]);
+  }, [accountRows, assets, netWorthHistory, selectedYear, latestInvestmentSnapshotForDefaults]);
 
 
 
