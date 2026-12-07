@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, ArrowDownRight, ArrowLeft, ArrowRight, ArrowRightLeft, ArrowUpRight,
   CalendarDays, CheckCircle2, Copy, Download, Gauge, Pencil, PiggyBank,
@@ -11,6 +11,12 @@ import {
 import { assetTypes, categories, demoAssets, demoFinancialAccounts, demoTransactions, people } from "./data/demo";
 import { isSupabaseConfigured, supabase } from "./lib/supabase";
 
+import { keys as backupKeys, emptyState, validateBackup, downloadBackup } from "./lib/backup";
+
+const IS_DEV = import.meta.env.DEV;
+const TEST_PROJECT = "https://nokkciukgzuulaqodbuc.supabase.co";
+const IS_TEST = import.meta.env.VITE_SUPABASE_URL === TEST_PROJECT;
+const STORAGE_PREFIX = `sf:${import.meta.env.VITE_SUPABASE_URL}:`;
 const TRANSACTIONS_KEY = "seimos-finansai-transactions-v1";
 const ASSETS_KEY = "seimos-finansai-assets-v1";
 const BUDGETS_KEY = "seimos-finansai-budgets-v1";
@@ -18,6 +24,7 @@ const FINANCIAL_ACCOUNTS_KEY = "seimos-finansai-accounts-v1";
 const NET_WORTH_HISTORY_KEY = "seimos-finansai-net-worth-history-v1";
 const INVESTMENT_HISTORY_KEY = "seimos-finansai-investment-history-v1";
 const MONTHS = ["Sausis", "Vasaris", "Kovas", "Balandis", "Gegužė", "Birželis", "Liepa", "Rugpjūtis", "Rugsėjis", "Spalis", "Lapkritis", "Gruodis"];
+const MONTH_SHORT = ["Sau", "Vas", "Kov", "Bal", "Geg", "Bir", "Lie", "Rgp", "Rgs", "Spa", "Lap", "Gru"];
 const EXPENSE_CATEGORIES = categories.filter((item) => item !== "Atlyginimas");
 
 const money = (value) => new Intl.NumberFormat("lt-LT", { style: "currency", currency: "EUR" }).format(Number(value) || 0);
@@ -26,7 +33,7 @@ const ym = (date) => date?.slice(0, 7) || "";
 
 function loadStorage(key, fallback) {
   try {
-    const saved = localStorage.getItem(key);
+    const saved = localStorage.getItem(STORAGE_PREFIX + key);
     return saved ? JSON.parse(saved) : fallback;
   } catch {
     return fallback;
@@ -54,14 +61,17 @@ function categoryEmoji(category) {
   return icons[category] || "•";
 }
 
-function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
+function FinanceApp({ initialData, onPersist, userEmail, onSignOut, draftKey, initialSync }) {
   const [activePage, setActivePage] = useState("overview");
-  const [transactions, setTransactions] = useState(() => initialData?.transactions ?? loadStorage(TRANSACTIONS_KEY, demoTransactions));
-  const [assets, setAssets] = useState(() => initialData?.assets ?? loadStorage(ASSETS_KEY, demoAssets));
-  const [budgets, setBudgets] = useState(() => initialData?.budgets ?? loadStorage(BUDGETS_KEY, []));
-  const [financialAccounts, setFinancialAccounts] = useState(() => initialData?.financialAccounts ?? loadStorage(FINANCIAL_ACCOUNTS_KEY, demoFinancialAccounts));
-  const [netWorthHistory, setNetWorthHistory] = useState(() => initialData?.netWorthHistory ?? loadStorage(NET_WORTH_HISTORY_KEY, []));
-  const [investmentHistoryRows, setInvestmentHistoryRows] = useState(() => initialData?.investmentHistory ?? loadStorage(INVESTMENT_HISTORY_KEY, []));
+  const [transactions, setTransactions] = useState(() => initialData?.transactions ?? []);
+  const [templates, setTemplates] = useState(() => initialData?.operationTemplates ?? []);
+  const [prefill, setPrefill] = useState(null);
+  const [dueRule, setDueRule] = useState(null);
+  const [assets, setAssets] = useState(() => initialData?.assets ?? []);
+  const [budgets, setBudgets] = useState(() => initialData?.budgets ?? []);
+  const [financialAccounts, setFinancialAccounts] = useState(() => initialData?.financialAccounts ?? []);
+  const [netWorthHistory, setNetWorthHistory] = useState(() => initialData?.netWorthHistory ?? []);
+  const [investmentHistoryRows, setInvestmentHistoryRows] = useState(() => initialData?.investmentHistory ?? []);
   const [periodMode, setPeriodMode] = useState("month");
   const [selectedYear, setSelectedYear] = useState(() => new Date().getFullYear());
   const [selectedMonth, setSelectedMonth] = useState(() => new Date().getMonth());
@@ -75,6 +85,24 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
   const [accountOpen, setAccountOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState(null);
   const [cloudStatus, setCloudStatus] = useState("saved");
+  const [syncTime, setSyncTime] = useState(initialSync);
+  const [syncError, setSyncError] = useState("");
+  const [pendingDraft, setPendingDraft] = useState(() => { try { return JSON.parse(sessionStorage.getItem(draftKey)); } catch { return null; } });
+  const latest = useRef(initialData);
+  const queue = useRef(Promise.resolve());
+  const blocked = useRef(Boolean(pendingDraft));
+  const outstanding = useRef(0);
+  useEffect(() => { if (blocked.current) { setCloudStatus("conflict"); setSyncError("Rasta neišsaugota ankstesnė kopija."); } }, []);
+  function keepDraft(payload) {
+    setPendingDraft(payload);
+    try { sessionStorage.setItem(draftKey, JSON.stringify(payload)); } catch { setSyncError("Nepavyko išsaugoti vietinės kopijos. Atsisiųskite JSON prieš uždarydami langą."); }
+  }
+  useEffect(() => {
+    const warn = e => { if (outstanding.current || blocked.current || pendingDraft) { e.preventDefault(); e.returnValue = ""; } };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [pendingDraft]);
+
   const [netWorthSnapshotOpen, setNetWorthSnapshotOpen] = useState(false);
   const [editingNetWorthSnapshot, setEditingNetWorthSnapshot] = useState(null);
   const [investmentSnapshotOpen, setInvestmentSnapshotOpen] = useState(false);
@@ -110,7 +138,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
     const expenses = rows.filter((i) => i.type === "expense").reduce((s, i) => s + Number(i.amount), 0);
     const invested = rows.filter((i) => i.type === "investment").reduce((s, i) => s + Number(i.amount), 0);
     const savings = income - expenses;
-    return { month: month.slice(0, 3), income, expenses, savings, invested, savingsAfterInvestment: savings - invested };
+    return { month: MONTH_SHORT[index], income, expenses, savings, invested, savingsAfterInvestment: savings - invested };
   }), [transactions, selectedYear]);
 
   const categoryData = useMemo(() => {
@@ -195,7 +223,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
       const rima = Number(row.rima || 0);
       return {
         ...row,
-        month: MONTHS[Number(row.monthKey.slice(5, 7)) - 1]?.slice(0, 3) || row.monthKey,
+        month: MONTH_SHORT[Number(row.monthKey.slice(5, 7)) - 1] || row.monthKey,
         evaldas,
         rima,
         total: row.evaldas == null && row.rima == null ? legacyTotal : evaldas + rima
@@ -210,7 +238,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
   const assetHistory = useMemo(() => MONTHS.map((month, index) => {
     const cutoff = `${selectedYear}-${String(index + 1).padStart(2, "0")}-31`;
     return {
-      month: month.slice(0, 3),
+      month: MONTH_SHORT[index],
       value: assets
         .filter((asset) => asset.type === "deposit")
         .filter((asset) => (asset.startDate || asset.valueDate || "1900-01-01") <= cutoff && (!asset.endDate || asset.endDate >= cutoff))
@@ -298,7 +326,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
           ...row,
           deposits: savedDeposits,
           otherAssets: savedOtherAssets,
-          month: MONTHS[Number(row.monthKey.slice(5, 7)) - 1]?.slice(0, 3) || row.monthKey,
+          month: MONTH_SHORT[Number(row.monthKey.slice(5, 7)) - 1] || row.monthKey,
           value: Number(row.financialAccounts || 0) + savedDeposits + Number(row.investments || 0) + savedOtherAssets - Number(row.liabilities || 0)
         };
       });
@@ -315,34 +343,34 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
 
 
 
-  async function persistState(patch) {
-    const payload = {
-      transactions,
-      assets,
-      budgets,
-      financialAccounts,
-      netWorthHistory,
-      investmentHistory: investmentHistoryRows,
-      ...patch
-    };
-
-    localStorage.setItem(TRANSACTIONS_KEY, JSON.stringify(payload.transactions));
-    localStorage.setItem(ASSETS_KEY, JSON.stringify(payload.assets));
-    localStorage.setItem(BUDGETS_KEY, JSON.stringify(payload.budgets));
-    localStorage.setItem(FINANCIAL_ACCOUNTS_KEY, JSON.stringify(payload.financialAccounts));
-    localStorage.setItem(NET_WORTH_HISTORY_KEY, JSON.stringify(payload.netWorthHistory));
-    localStorage.setItem(INVESTMENT_HISTORY_KEY, JSON.stringify(payload.investmentHistory));
-
-    if (!onPersist) return;
+  function persistState(patch) {
+    const payload = {...latest.current, ...patch};
+    latest.current = payload;
+    keepDraft(payload);
+    if (blocked.current) return Promise.resolve(false);
+    outstanding.current++;
     setCloudStatus("saving");
-    try {
-      await onPersist(payload);
-      setCloudStatus("saved");
-    } catch (error) {
-      console.error(error);
-      setCloudStatus("error");
-      window.alert("Nepavyko išsaugoti duomenų Supabase. Vietinė kopija naršyklėje išsaugota.");
-    }
+    const task = queue.current.then(async () => {
+      if (blocked.current) return false;
+      try {
+        const stamp = await onPersist(payload);
+        setSyncTime(stamp);
+        return true;
+      } catch (error) {
+        blocked.current = true;
+        setCloudStatus(error.code === "SF_CONFLICT" ? "conflict" : "error");
+        setSyncError(error.message || "Saugojimo klaida");
+        return false;
+      }
+    }).finally(() => {
+      outstanding.current--;
+      if (!outstanding.current && !blocked.current) {
+        setCloudStatus("saved"); setPendingDraft(null);
+        try { sessionStorage.removeItem(draftKey); } catch {}
+      }
+    });
+    queue.current = task;
+    return task;
   }
 
   function saveTransactions(next) {
@@ -466,7 +494,24 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
     setSelectedYear(nextYear);
   }
 
+  function saveTemplate(item, frequency) {
+    if (blocked.current) return;
+    const {id, date, ...fields} = item;
+    const next = [...(latest.current.operationTemplates || []), {...fields, id: crypto.randomUUID(), amount: Number(item.amount), frequency, nextDate: date, day: Number(date.slice(8,10))}];
+    setTemplates(next); void persistState({operationTemplates: next});
+  }
+  function useTemplate(rule, due = false) {
+    const {id, frequency, nextDate, day, ...fields} = rule;
+    setEditingTransaction(null); setPrefill({...fields, date: due ? nextDate : localDate()}); setDueRule(due ? rule : null); setTransactionOpen(true);
+  }
   function submitTransaction(item) {
+    if (blocked.current) return;
+    if (dueRule) {
+      const next = (latest.current.operationTemplates || []).map(rule => rule.id === dueRule.id ? {...rule, nextDate: advanceDate(rule)} : rule);
+      const rows = [{...item, id: crypto.randomUUID(), amount: Number(item.amount)}, ...(latest.current.transactions || [])];
+      setTransactions(rows); setTemplates(next); void persistState({transactions: rows, operationTemplates: next});
+      setDueRule(null); setPrefill(null); setTransactionOpen(false); return;
+    }
     if (editingTransaction) {
       saveTransactions(transactions.map((row) =>
         row.id === editingTransaction.id ? { ...item, id: row.id, amount: Number(item.amount) } : row
@@ -479,6 +524,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
   }
 
   function editTransaction(item) {
+    setPrefill(null); setDueRule(null);
     setEditingTransaction(item);
     setTransactionOpen(true);
   }
@@ -590,6 +636,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
   }
 
   function openNewTransaction() {
+    setPrefill(null); setDueRule(null);
     setEditingTransaction(null);
     setTransactionOpen(true);
   }
@@ -615,17 +662,20 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
           <button className={`nav-item ${activePage === "investments" ? "active" : ""}`} onClick={() => setActivePage("investments")}>Investicijos</button>
           <button className={`nav-item ${activePage === "networth" ? "active" : ""}`} onClick={() => setActivePage("networth")}>Grynasis turtas</button>
           <button className={`nav-item ${activePage === "analytics" ? "active" : ""}`} onClick={() => setActivePage("analytics")}>Analitika</button>
+          <button className={`nav-item ${activePage === "settings" ? "active" : ""}`} onClick={() => setActivePage("settings")}>Nustatymai</button>
         </nav>
         <div className="sidebar-footer cloud-footer">
-          <span>V2.5.3 · Pinigų srautų grafikas</span>
-          <span className={`cloud-status ${cloudStatus}`}>{cloudStatus === "saving" ? "Saugoma…" : cloudStatus === "error" ? "Saugojimo klaida" : "Duomenys išsaugoti"}</span>
+          <span>V3.0.6 · Operacijų šablonai</span>
+          <span className={`cloud-status ${cloudStatus}`}>{cloudStatus === "saving" ? "Saugoma…" : cloudStatus === "conflict" ? "Sinchronizavimo konfliktas" : cloudStatus === "error" ? "Saugojimo klaida" : "Duomenys išsaugoti"}</span>
           <small>{userEmail}</small>
-          <button onClick={onSignOut}>Atsijungti</button>
+          <button onClick={() => { if (!pendingDraft && !outstanding.current && !blocked.current) onSignOut(); else window.alert("Pirmiausia atsisiųskite neišsaugotų duomenų kopiją ir atnaujinkite duomenis."); }}>Atsijungti</button>
         </div>
       </aside>
 
       <main className="main-content">
-        <PeriodBar
+        {(cloudStatus === "conflict" || cloudStatus === "error") && <div className="backup-panel" role="alert"><h2>Duomenų saugojimas sustabdytas</h2><p>{syncError}</p><p>Neatkurkite visos kopijos aklai: joje gali nebūti kito naudotojo pakeitimų. Atsisiųskite savo kopiją ir palyginkite operacijas.</p><button className="primary-button" onClick={() => downloadBackup(pendingDraft || latest.current,"neissaugoti")}>Atsisiųsti neišsaugotą kopiją</button> <button className="secondary-button" onClick={() => { if(window.confirm("Ar išsaugojote savo JSON kopiją? Vietiniai pakeitimai bus atmesti ir įkelti serverio duomenys.")) { try { sessionStorage.removeItem(draftKey); } catch {} window.location.reload(); } }}>Įkelti serverio duomenis</button></div>}
+        <fieldset disabled={cloudStatus === "conflict" || cloudStatus === "error"} style={{border:0,padding:0,margin:0,minWidth:0}}>
+        {activePage !== "settings" && <PeriodBar
           mode={periodMode}
           setMode={setPeriodMode}
           year={selectedYear}
@@ -633,11 +683,17 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
           month={selectedMonth}
           setMonth={setSelectedMonth}
           shiftMonth={shiftMonth}
-        />
+        />}
 
         {activePage === "overview" && (
           <Overview
             totals={totals}
+            transactions={transactions}
+            netWorth={netWorthData.netWorth}
+            investments={netWorthData.investments}
+            investmentMonth={latestInvestmentSnapshotForDefaults?.monthKey}
+            onInvestments={() => setActivePage("investments")}
+            onNetWorth={() => setActivePage("networth")}
             periodMode={periodMode}
             year={selectedYear}
             month={selectedMonth}
@@ -657,6 +713,11 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
         )}
 
         {activePage === "transactions" && (
+          <>
+          <div className="backup-panel"><h2>Operacijų šablonai ir priminimai</h2><p>Šabloną sukurkite naujos operacijos lange. Suplanuotos operacijos įtraukiamos tik patvirtinus.</p>
+          {templates.length === 0 && <p>Šablonų dar nėra.</p>}
+          {templates.map(rule => <div key={rule.id} style={{display:"flex",flexWrap:"wrap",gap:10,alignItems:"center",padding:"8px 0"}}><strong>{rule.description} · {Number(rule.amount).toFixed(2)} €</strong><span>{rule.frequency === "none" ? "Šablonas" : `Kita data: ${rule.nextDate}${rule.nextDate <= localDate() ? " · Laikas patvirtinti" : ""}`}</span><button className="secondary-button" onClick={()=>useTemplate(rule)}>Naudoti</button>{rule.frequency !== "none" && rule.nextDate <= localDate() && <button className="primary-button" onClick={()=>useTemplate(rule,true)}>Patvirtinti mokėjimą</button>}<button className="secondary-button" onClick={()=>{if(window.confirm("Pašalinti šabloną?")){const next=(latest.current.operationTemplates||[]).filter(x=>x.id!==rule.id);setTemplates(next);void persistState({operationTemplates:next});}}}>Pašalinti</button></div>)}
+          </div>
           <TransactionsCenter
             transactions={transactions}
             financialAccounts={financialAccounts}
@@ -668,6 +729,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
             onDuplicate={duplicateTransaction}
             onDelete={deleteTransaction}
           />
+          </>
         )}
 
         {activePage === "budgets" && (
@@ -744,6 +806,15 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
           />
         )}
 
+        {activePage === "settings" && <BackupSettings syncTime={syncTime} cloudStatus={cloudStatus} payload={{transactions, assets, budgets, financialAccounts, netWorthHistory, investmentHistory: investmentHistoryRows, operationTemplates: templates}} onRestore={async (next) => {
+          if (cloudStatus !== "saved") throw Error("Pirmiausia išsaugokite dabartinius duomenis.");
+          // Persist before replacing visible state.
+          if (!(await persistState(next))) throw Error("Atkūrimas neišsaugotas. Patikrinkite sinchronizavimo būseną.");
+          for (const [key, storageKey] of Object.entries({transactions:TRANSACTIONS_KEY,assets:ASSETS_KEY,budgets:BUDGETS_KEY,financialAccounts:FINANCIAL_ACCOUNTS_KEY,netWorthHistory:NET_WORTH_HISTORY_KEY,investmentHistory:INVESTMENT_HISTORY_KEY})) { try { localStorage.setItem(STORAGE_PREFIX + storageKey, JSON.stringify(next[key])); } catch {} }
+          setTransactions(next.transactions); setAssets(next.assets); setBudgets(next.budgets);
+          setFinancialAccounts(next.financialAccounts); setNetWorthHistory(next.netWorthHistory); setInvestmentHistoryRows(next.investmentHistory); setTemplates(next.operationTemplates);
+        }} />}
+
         {activePage === "analytics" && (
           <AnalyticsCenter
             transactions={transactions}
@@ -756,11 +827,15 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut }) {
             categoryData={categoryData}
           />
         )}
+        </fieldset>
       </main>
 
       {transactionOpen && (
         <TransactionModal
           initial={editingTransaction}
+          prefill={prefill}
+          onSaveTemplate={dueRule ? null : saveTemplate}
+          blocked={cloudStatus === "conflict" || cloudStatus === "error"}
           assets={assets}
           financialAccounts={financialAccounts.filter((account) => account.active)}
           initialDate={`${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, "0")}-${String(new Date().getDate()).padStart(2, "0")}`}
@@ -843,12 +918,41 @@ function PeriodBar({ mode, setMode, year, setYear, month, setMonth, shiftMonth }
   );
 }
 
-function Overview({ totals, periodMode, year, month, trendData, categoryData, rows, yearlyData, assetSummary, budgetSummary, accountSummary, onNew, onAssets, onTransactions, onBudgets, onAccounts }) {
+function Overview({ transactions, investments, investmentMonth, onInvestments, netWorth, onNetWorth, totals, periodMode, year, month, trendData, categoryData, rows, yearlyData, assetSummary, budgetSummary, accountSummary, onNew, onAssets, onTransactions, onBudgets, onAccounts }) {
   const title = periodMode === "year" ? `${year} metų apžvalga` : `${year} m. ${MONTHS[month].toLowerCase()}`;
+  const now = new Date();
+  const current = year === now.getFullYear() && month === now.getMonth();
+  const future = year > now.getFullYear() || (year === now.getFullYear() && month > now.getMonth());
+  const keyOf = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
+  const prev = new Date(year, month - 1, 1);
+  const previousKey = keyOf(prev);
+  const days = new Date(year, month + 1, 0).getDate();
+  const cutoff = current ? now.getDate() : days;
+  const sum = (list, type) => list.filter(r => r.type === type).reduce((a,r) => a + Number(r.amount || 0), 0);
+  const comparableRows = current ? rows.filter(r => Number(r.date.slice(8,10)) <= cutoff) : rows;
+  const previousRows = transactions.filter(r => ym(r.date) === previousKey && (!current || Number(r.date.slice(8,10)) <= cutoff));
+  const compare = periodMode === "month" && !future;
+  const previousIncome = sum(previousRows,"income"), previousExpenses = sum(previousRows,"expense");
+  const currentIncome = sum(comparableRows,"income"), currentExpenses = sum(comparableRows,"expense");
+  const signed = n => `${n > 0 ? "+" : ""}${money(n)}`;
+  const change = (a,b) => `${signed(a-b)}${b ? ` (${a>b?"+":""}${((a-b)/b*100).toFixed(1)} %)` : ""}`;
+  const comparisonLabel = current ? `Iki ${cutoff} d.` : "Prieš mėn.";
+  const end = periodMode === "year" ? new Date(year,11,1) : new Date(year,month,1);
+  const lastComplete = new Date(now.getFullYear(),now.getMonth()-1,1);
+  const anchor = end > lastComplete ? lastComplete : end;
+  const keys = new Set(Array.from({length:12},(_,i)=>keyOf(new Date(anchor.getFullYear(),anchor.getMonth()-i,1))));
+  const average = sum(transactions.filter(r=>keys.has(ym(r.date))),"expense") / 12;
+  const reserveKeys = new Set(Array.from({length:12},(_,i)=>keyOf(new Date(lastComplete.getFullYear(),lastComplete.getMonth()-i,1))));
+  const reserveAverage = sum(transactions.filter(r=>reserveKeys.has(ym(r.date))),"expense") / 12;
+  const reserveMonths = reserveAverage > 0 ? Math.max(0,accountSummary.total) / reserveAverage : null;
+  const rate = currentIncome ? (currentIncome-currentExpenses)/currentIncome*100 : null;
+  const previousRate = previousIncome ? (previousIncome-previousExpenses)/previousIncome*100 : null;
+  const rateDelta = rate !== null && previousRate !== null ? rate-previousRate : null;
+
   return (
     <>
       <header className="topbar overview-topbar">
-        <div><p className="eyebrow">{title}</p><h1>Šeimos finansų apžvalga</h1><p className="subtitle">Pajamos, išlaidos, biudžetai ir turtas vienoje vietoje.</p></div>
+        <div><p className="eyebrow">{title}</p><h1>Šeimos finansų apžvalga</h1><p className="subtitle">Pajamos, išlaidos, investicijos ir turtas vienoje vietoje.</p></div>
         <button className="primary-button" onClick={onNew}><Plus size={18}/>Nauja operacija</button>
       </header>
 
@@ -866,11 +970,17 @@ function Overview({ totals, periodMode, year, month, trendData, categoryData, ro
       </section>
 
       <section className="metrics-grid five">
-        <Metric tone="income" label="Pajamos" value={money(totals.income)} helper="Pasirinktas laikotarpis" icon={<ArrowUpRight/>}/>
-        <Metric tone="expense" label="Išlaidos" value={money(totals.expenses)} helper="Pasirinktas laikotarpis" icon={<ArrowDownRight/>} onClick={onTransactions}/>
-        <Metric tone="saving" label="Sutaupyta" value={money(totals.savings)} helper={`${totals.savingsRate.toFixed(1)} % pajamų`} icon={<PiggyBank/>}/>
-        <Metric tone="budget" label="Biudžetas" value={budgetSummary.limit ? `${budgetSummary.percentage.toFixed(0)} %` : "Nenustatyta"} helper={budgetSummary.limit ? `${money(budgetSummary.spent)} iš ${money(budgetSummary.limit)}` : "Nustatykite limitus"} icon={<Gauge/>} onClick={onBudgets}/>
+        <Metric tone="income" label="Pajamos" value={money(totals.income)} helper={compare ? `${comparisonLabel}: ${change(currentIncome,previousIncome)}` : "Pasirinktas laikotarpis"} icon={<ArrowUpRight/>}/>
+        <Metric tone="expense" label="Išlaidos" value={money(totals.expenses)} helper={compare ? `${comparisonLabel}: ${change(currentExpenses,previousExpenses)}` : "Pasirinktas laikotarpis"} icon={<ArrowDownRight/>} onClick={onTransactions}/>
+        <Metric tone="saving" label="Sutaupyta" value={money(totals.savings)} helper={`${totals.savingsRate.toFixed(1)} % pajamų${compare && rateDelta !== null ? ` · ${rateDelta>0?"+":""}${rateDelta.toFixed(1)} p. p.` : ""}`} icon={<PiggyBank/>}/>
+        <Metric tone="investment" label="Investicijos" value={investmentMonth ? money(investments) : "—"} helper={investmentMonth ? `Portfelio vertė · ${investmentMonth}` : "Nėra investicijų istorijos"} icon={<PiggyBank/>} onClick={onInvestments}/>
         <Metric tone="account" label="Finansinės paskyros" value={money(accountSummary.total)} helper={`${accountSummary.count} aktyvios paskyros`} icon={<WalletCards/>} onClick={onAccounts}/>
+      </section>
+
+      <section className="metrics-grid three">
+        <Metric tone="account" label="Grynasis turtas" value={money(netWorth)} helper="Dabartinė vertė" icon={<WalletCards/>} onClick={onNetWorth}/>
+        <Metric tone="expense" label="Vid. mėnesio išlaidos" value={money(average)} helper={`12 pilnų mėn. iki ${keyOf(anchor)}`} icon={<CalendarDays/>}/>
+        <Metric tone="budget" label="Finansinis rezervas" value={reserveMonths === null ? "—" : `${reserveMonths.toLocaleString("lt-LT",{minimumFractionDigits:1,maximumFractionDigits:1})} mėn.`} helper={reserveMonths === null ? "Nėra išlaidų vidurkio" : "Paskyrų likutis / 12 pilnų mėn. vidurkis"} icon={<Gauge/>} onClick={onAccounts}/>
       </section>
 
       {periodMode === "month" && budgetSummary.limit > 0 && (
@@ -985,12 +1095,19 @@ function AnalyticsCenter({ transactions, periodMode, year, month, periodRows, to
   const investmentRate = totals.income > 0 ? totals.invested / totals.income * 100 : null;
 
   const daysCovered = useMemo(() => {
-    if (periodMode === "year") return new Date(year, 1, 29).getMonth() === 1 ? 366 : 365;
     const today = new Date();
+    if (periodMode === "year") {
+      const end = year === today.getFullYear() ? Date.UTC(year, today.getMonth(), today.getDate() + 1) : Date.UTC(year + 1, 0, 1);
+      return Math.max(1, (end - Date.UTC(year, 0, 1)) / 86400000);
+    }
     const isCurrentMonth = today.getFullYear() === year && today.getMonth() === month;
     return isCurrentMonth ? Math.max(1, today.getDate()) : new Date(year, month + 1, 0).getDate();
   }, [periodMode, year, month]);
   const averageDailyExpense = totals.expenses / daysCovered;
+  const forecastToday = new Date();
+  const showForecast = periodMode === "month" && year === forecastToday.getFullYear() && month === forecastToday.getMonth();
+  const forecastExpenses = expenseRows.filter(r => Number(r.date.slice(8,10)) <= forecastToday.getDate()).reduce((sum,r)=>sum+Number(r.amount||0),0);
+  const forecast = forecastExpenses / forecastToday.getDate() * new Date(year,month+1,0).getDate();
 
   const cashFlowAll = useMemo(() => {
     const monthly = {};
@@ -1017,7 +1134,7 @@ function AnalyticsCenter({ transactions, periodMode, year, month, periodRows, to
         ...row,
         savings,
         savingsAfterInvestment: savings - row.invested,
-        monthLabel: `${MONTHS[m - 1].slice(0, 3)} ${String(y).slice(2)}`,
+        monthLabel: `${MONTH_SHORT[m - 1]} ${String(y).slice(2)}`,
         fullLabel: `${MONTHS[m - 1]} ${y}`
       });
       m += 1;
@@ -1123,15 +1240,18 @@ function AnalyticsCenter({ transactions, periodMode, year, month, periodRows, to
   const biggestDecrease = categoriesWithActivity.slice().sort((a, b) => a.difference - b.difference)[0];
   const [trendCategory, setTrendCategory] = useState("Maistas");
   const categoryTrend12m = useMemo(() => {
-    const end = new Date(year, month, 1);
+    const today = new Date();
+    const endMonth = periodMode === "year" ? (year === today.getFullYear() ? today.getMonth() : 11) : month;
+    const end = new Date(year, endMonth, 1);
     return Array.from({ length: 12 }, (_, idx) => {
       const d = new Date(end.getFullYear(), end.getMonth() - (11 - idx), 1);
       const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
       const value = transactions.filter((item) => item.type === "expense" && item.category === trendCategory && ym(item.date) === key).reduce((sum, item) => sum + Number(item.amount), 0);
-      return { label: `${MONTHS[d.getMonth()].slice(0,3)} ${String(d.getFullYear()).slice(2)}`, value };
+      return { label: `${MONTH_SHORT[d.getMonth()]} ${String(d.getFullYear()).slice(2)}`, value };
     });
-  }, [transactions, trendCategory, year, month]);
-  const trendAverage = categoryTrend12m.length ? categoryTrend12m.reduce((sum,row)=>sum+row.value,0) / categoryTrend12m.length : 0;
+  }, [transactions, trendCategory, year, month, periodMode]);
+  const trendTotal = categoryTrend12m.reduce((sum, row) => sum + row.value, 0);
+  const trendAverage = trendTotal / 12;
 
   const title = periodMode === "year" ? `${year} metų analizė` : `${year} m. ${MONTHS[month].toLowerCase()} analizė`;
   const comparisonLabel = periodMode === "year" ? "palyginti su ankstesniais metais" : "palyginti su ankstesniu mėnesiu";
@@ -1175,6 +1295,8 @@ function AnalyticsCenter({ transactions, periodMode, year, month, periodRows, to
         <Metric tone="account" label="Vidutinė dienos išlaida" value={money(averageDailyExpense)} helper={`${daysCovered} laikotarpio dienos`} icon={<CalendarDays/>}/>
         <Metric tone="investment" label="Investavimo rodiklis" value={investmentRate === null ? "—" : `${investmentRate.toFixed(1)} %`} helper={investmentRate === null ? "Laikotarpiu pajamų nėra" : "Pajamų dalis, nukreipta investicijoms"} icon={<ArrowUpRight/>}/>
       </section>
+
+      {showForecast && <section className="metrics-grid three"><Metric tone="budget" label="Mėnesio išlaidų prognozė" value={money(forecast)} helper={`Pagal ${forecastToday.getDate()} d. išlaidų tempą`} icon={<Gauge/>}/></section>}
 
       <section className="analytics-grid-main">
         <article className="card analytics-trend-card cashflow-card">
@@ -1239,7 +1361,7 @@ function AnalyticsCenter({ transactions, periodMode, year, month, periodRows, to
       </section>
 
       <section className="card category-trend-card">
-        <div className="card-header chart-filter-header"><div><p className="card-kicker">12 mėnesių tendencija</p><h2>Kategorijos išlaidų istorija</h2></div><div className="category-trend-controls"><select value={trendCategory} onChange={(e)=>setTrendCategory(e.target.value)}>{EXPENSE_CATEGORIES.map((category)=><option key={category} value={category}>{category}</option>)}</select><span>12 mėn. vidurkis <strong>{money(trendAverage)}</strong></span></div></div>
+        <div className="card-header chart-filter-header"><div><p className="card-kicker">12 mėnesių tendencija</p><h2>Kategorijos išlaidų istorija</h2></div><div className="category-trend-controls"><select value={trendCategory} onChange={(e)=>setTrendCategory(e.target.value)}>{EXPENSE_CATEGORIES.map((category)=><option key={category} value={category}>{category}</option>)}</select><span>12 mėn. suma <strong>{money(trendTotal)}</strong></span><span title="Įtraukiami ir mėnesiai be išlaidų">12 mėn. vidurkis <strong>{money(trendAverage)}</strong></span></div></div>
         <div className="category-trend-chart"><ResponsiveContainer width="100%" height="100%"><BarChart data={categoryTrend12m}><CartesianGrid strokeDasharray="3 3" vertical={false}/><XAxis dataKey="label"/><YAxis/><Tooltip formatter={money}/><Bar dataKey="value" name={trendCategory} fill="#2563eb" radius={[7,7,0,0]}/></BarChart></ResponsiveContainer></div>
       </section>
 
@@ -1687,7 +1809,7 @@ function Investments({ data, history, snapshots, transactions, year, month, peri
     const [y, m] = String(row.monthKey || "").split("-");
     const hasContributed = row.evaldasContributed != null && row.rimaContributed != null;
     const contributedTotal = hasContributed ? Number(row.evaldasContributed || 0) + Number(row.rimaContributed || 0) : null;
-    return { ...row, label: `${MONTHS[Number(m)-1]?.slice(0,3) || m} ${String(y).slice(2)}`, evaldas, rima, total, contributedTotal };
+    return { ...row, label: `${MONTH_SHORT[Number(m)-1] || m} ${String(y).slice(2)}`, evaldas, rima, total, contributedTotal };
   });
   const rangeCount = chartRange === "3m" ? 3 : chartRange === "6m" ? 6 : chartRange === "12m" ? 12 : null;
   const investmentChartData = rangeCount ? investmentChartAll.slice(-rangeCount) : investmentChartAll;
@@ -1758,7 +1880,7 @@ function NetWorth({ data, year, snapshots, onNewSnapshot, onEditSnapshot, onDele
   const yearRows = allHistory.filter((row) => row.monthKey.startsWith(String(year))).reverse();
   const netWorthChartAll = allHistory.map((row) => {
     const [y, m] = String(row.monthKey || "").split("-");
-    return { ...row, label: `${MONTHS[Number(m)-1]?.slice(0,3) || m} ${String(y).slice(2)}`, value: snapshotValue(row) };
+    return { ...row, label: `${MONTH_SHORT[Number(m)-1] || m} ${String(y).slice(2)}`, value: snapshotValue(row) };
   });
   const rangeCount = chartRange === "3m" ? 3 : chartRange === "6m" ? 6 : chartRange === "12m" ? 12 : null;
   const netWorthChartData = rangeCount ? netWorthChartAll.slice(-rangeCount) : netWorthChartAll;
@@ -1880,10 +2002,17 @@ function TransactionRow({ item }) {
   return <div className="transaction-row"><div className={`transaction-icon ${item.type}`}>{icon}</div><div className="transaction-main"><strong>{item.description}</strong><span>{details}</span></div><div className="transaction-date">{dateLt(item.date)}</div><strong className={`transaction-amount ${item.type}`}>{prefix}{money(item.amount)}</strong></div>;
 }
 
-function TransactionModal({ initial, initialDate, assets, financialAccounts, onClose, onSubmit }) {
+function localDate(d = new Date()) { return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; }
+function advanceDate(rule) {
+  const [y,m,d] = rule.nextDate.split("-").map(Number);
+  if(rule.frequency === "weekly") return localDate(new Date(y,m-1,d+7));
+  const target = new Date(y,m-1+(rule.frequency === "yearly" ? 12 : 1),1);
+  return localDate(new Date(target.getFullYear(),target.getMonth(),Math.min(rule.day,new Date(target.getFullYear(),target.getMonth()+1,0).getDate())));
+}
+function TransactionModal({ initial, prefill, onSaveTemplate, blocked, initialDate, assets, financialAccounts, onClose, onSubmit }) {
   const activeAccounts = financialAccounts || [];
   const investmentAssets = (assets || []).filter((asset) => asset.type === "investment");
-  const [form, setForm] = useState(initial || {
+  const [form, setForm] = useState(initial || prefill || {
     date: initialDate,
     type: "expense",
     category: "Maistas",
@@ -1900,8 +2029,11 @@ function TransactionModal({ initial, initialDate, assets, financialAccounts, onC
   const isTransfer = form.type === "transfer";
   const isInvestment = form.type === "investment";
 
+  const [frequency,setFrequency] = useState("none");
+  const [templateMessage,setTemplateMessage] = useState("");
   function submit(event) {
     event.preventDefault();
+    if (blocked || !form.date || !Number.isFinite(Number(form.amount))) return;
     if (!form.description.trim() || Number(form.amount) <= 0) return;
     if (isTransfer && (!form.fromAccountId || !form.toAccountId || form.fromAccountId === form.toAccountId)) return;
     if (isInvestment && (!form.accountId || !form.investmentAssetId)) return;
@@ -1909,7 +2041,7 @@ function TransactionModal({ initial, initialDate, assets, financialAccounts, onC
     const from = activeAccounts.find((item) => item.id === form.fromAccountId);
     const to = activeAccounts.find((item) => item.id === form.toAccountId);
     const investment = investmentAssets.find((item) => item.id === form.investmentAssetId);
-    onSubmit(isTransfer ? {
+    const normalized = isTransfer ? {
       ...form,
       category: "Perkėlimas",
       account: "",
@@ -1924,7 +2056,10 @@ function TransactionModal({ initial, initialDate, assets, financialAccounts, onC
     } : {
       ...form,
       account: account?.name || ""
-    });
+    };
+    if (isTransfer ? !from || !to : !account || (isInvestment && !investment)) {setTemplateMessage("Pasirinkite galiojančias paskyras ir investiciją.");return;}
+    if(event.nativeEvent.submitter?.value === "template" && onSaveTemplate) {onSaveTemplate(normalized,frequency);setTemplateMessage("Šablonas pridėtas. Operacija dar neįrašyta.");return;}
+    onSubmit(normalized);
   }
 
   return <div className="modal-backdrop"><form className="modal" onSubmit={submit}>
@@ -1959,7 +2094,9 @@ function TransactionModal({ initial, initialDate, assets, financialAccounts, onC
       <label>Suma<input type="number" min="0" step="0.01" value={form.amount} onChange={(e)=>set("amount",e.target.value)}/></label>
       <label>Asmuo<select value={form.person || people[0]} onChange={(e)=>set("person",e.target.value)}>{people.map(x=><option key={x}>{x}</option>)}<option>Šeima</option></select></label>
     </div>
-    <button className="primary-button full" disabled={isInvestment && !investmentAssets.length}>{initial ? "Išsaugoti pakeitimus" : "Išsaugoti operaciją"}</button>
+    {!initial && onSaveTemplate && <div><label>Šablono periodiškumas<select value={frequency} onChange={e=>setFrequency(e.target.value)}><option value="none">Tik šablonas</option><option value="weekly">Kas savaitę</option><option value="monthly">Kas mėnesį</option><option value="yearly">Kas metus</option></select></label><p>Data – pirmos planuojamos operacijos data.</p><button className="secondary-button" type="submit" value="template" disabled={blocked}>Išsaugoti tik šabloną</button></div>}
+    {templateMessage && <p role="status">{templateMessage}</p>}
+    <button className="primary-button full" disabled={blocked || (isInvestment && !investmentAssets.length)}>{initial ? "Išsaugoti pakeitimus" : "Išsaugoti operaciją"}</button>
   </form></div>;
 }
 
@@ -2036,7 +2173,39 @@ function ModalHeader({ title, onClose }) {
   return <div className="modal-header"><div><p className="card-kicker">Šeimos finansai</p><h2>{title}</h2></div><button type="button" className="icon-button" onClick={onClose}><X size={20}/></button></div>;
 }
 
+function BackupSettings({payload, cloudStatus, onRestore, syncTime}) {
+  const [backupTime,setBackupTime] = useState(null);
+  const [candidate,setCandidate] = useState(null);
+  const [message,setMessage] = useState("");
+  const [busy,setBusy] = useState(false);
+  const labels = ["Operacijos","Turtas ir indėliai","Biudžetai","Finansinės paskyros","Grynojo turto istorija","Investicijų istorija","Operacijų šablonai"];
+  async function readFile(event) {
+    const file = event.target.files?.[0]; event.target.value = "";
+    setCandidate(null); setMessage("");
+    if (!file) return;
+    try { if(file.size > 20*1024*1024) throw Error("Failas per didelis (20 MB riba)."); setCandidate(validateBackup(JSON.parse(await file.text()))); }
+    catch(e) {setMessage(e.message);}
+  }
+  async function restore() {
+    if (!candidate || busy || cloudStatus !== "saved") return;
+    if (!window.confirm("Visi dabartiniai šeimos finansiniai duomenys bus pakeisti. Tęsti?")) return;
+    setBusy(true); setMessage("");
+    try { downloadBackup(payload,"pries-atkurima"); setBackupTime(new Date().toISOString()); await onRestore(candidate); setCandidate(null); setMessage("Duomenys atkurti. Prieš atkūrimą inicijuotas atsarginės kopijos atsisiuntimas."); }
+    catch(e) {setMessage("Atkūrimas nepavyko: " + e.message);}
+    finally {setBusy(false);}
+  }
+  return <section><h1>Nustatymai</h1><p>Finansinių duomenų atsarginės kopijos ir sistemos informacija.</p>
+    <div className="backup-panel"><h2>Atsarginė kopija</h2><p>JSON faile saugomi visi finansinių duomenų sąrašai ir šablonai. Faile nėra prisijungimo raktų, tačiau yra privatūs finansiniai duomenys.</p><button className="primary-button" disabled={busy} onClick={()=>{downloadBackup(payload);setBackupTime(new Date().toISOString());}}>Atsisiųsti JSON kopiją</button></div>
+    <div className="backup-panel"><h2>Atkurti duomenis</h2><p>Pasirinkite šios sistemos JSON kopiją. Atkūrimas pakeičia visus duomenis, o ne juos sujungia.</p><label className="secondary-button" style={{display:"inline-block",cursor:"pointer"}}>Pasirinkti JSON failą<input type="file" accept=".json,application/json" disabled={busy} onChange={readFile} style={{position:"absolute",width:1,height:1,opacity:0}}/></label>
+    {candidate && <div><h3>Importo peržiūra</h3>{backupKeys.map((k,i)=><p key={k}>{labels[i]}: {payload[k].length} → {candidate[k].length}</p>)}<button className="primary-button" disabled={busy || cloudStatus !== "saved"} onClick={restore}>{busy?"Atkuriama…":"Sukurti kopiją ir atkurti"}</button> <button disabled={busy} onClick={()=>setCandidate(null)}>Atšaukti</button></div>}
+    {message && <p role="status">{message}</p>}</div>
+    <div className="backup-panel"><h2>Sistemos informacija</h2><p>Versija: V3.0.6</p><p>Aplinka: {IS_TEST?"Testinė aplinka":"Pagrindinė"}</p><p>Supabase: {import.meta.env.VITE_SUPABASE_URL}</p><p>Paskutinis serverio įrašas: {syncTime ? new Date(syncTime).toLocaleString("lt-LT") : "—"}</p><p>Paskutinis kopijos eksportas šiame lange: {backupTime ? new Date(backupTime).toLocaleString("lt-LT") : "—"}</p><p>Sinchronizavimas: {cloudStatus === "saved"?"Išsaugota":cloudStatus === "saving"?"Saugoma":"Klaida"}</p></div>
+  </section>;
+}
+
 function App() {
+  const revision = useRef(null);
+  const [initialSync,setInitialSync] = useState(null);
   const [session, setSession] = useState(null);
   const [loading, setLoading] = useState(true);
   const [household, setHousehold] = useState(null);
@@ -2044,7 +2213,7 @@ function App() {
   const [setupError, setSetupError] = useState("");
 
   useEffect(() => {
-    if (!isSupabaseConfigured) {
+    if (!isSupabaseConfigured || (IS_DEV && !IS_TEST)) {
       setLoading(false);
       return;
     }
@@ -2068,7 +2237,7 @@ function App() {
   useEffect(() => {
     if (!session) return;
     void loadHousehold();
-  }, [session]);
+  }, [session?.user?.id]);
 
   async function loadHousehold() {
     setLoading(true);
@@ -2097,7 +2266,7 @@ function App() {
 
     const { data: stateRow, error: stateError } = await supabase
       .from("household_state")
-      .select("payload")
+      .select("payload, revision, updated_at")
       .eq("household_id", membership.household_id)
       .maybeSingle();
 
@@ -2107,14 +2276,10 @@ function App() {
       return;
     }
 
-    setInitialData(stateRow?.payload || {
-      transactions: [],
-      assets: [],
-      budgets: [],
-      financialAccounts: demoFinancialAccounts,
-      netWorthHistory: [],
-      investmentHistory: []
-    });
+    if (!stateRow) { setSetupError("Nerastas šeimos duomenų įrašas."); setLoading(false); return; }
+    revision.current = stateRow.revision;
+    setInitialSync(stateRow.updated_at);
+    setInitialData({...emptyState(), ...(stateRow.payload || {})});
     setLoading(false);
   }
 
@@ -2146,44 +2311,31 @@ function App() {
   }
 
   async function persistCloud(payload) {
-    if (!household) return;
-    const { error } = await supabase
-      .from("household_state")
-      .upsert({
-        household_id: household.id,
-        payload,
-        updated_by: session.user.id,
-        updated_at: new Date().toISOString()
-      }, { onConflict: "household_id" });
-
+    if (!household) throw Error("Šeima nepasirinkta.");
+    const { data, error } = await supabase.rpc("save_household_state_v2", { target_id: household.id, expected_revision: revision.current, next_payload: payload });
     if (error) throw error;
+    if (!data || !data.length) { const e = Error("Serverio duomenys pasikeitė. Jūsų pakeitimai neperrašė kito naudotojo duomenų."); e.code = "SF_CONFLICT"; throw e; }
+    revision.current = data[0].revision;
+    return data[0].updated_at;
   }
 
-  async function importLocalData() {
-    const payload = {
-      transactions: loadStorage(TRANSACTIONS_KEY, []),
-      assets: loadStorage(ASSETS_KEY, []),
-      budgets: loadStorage(BUDGETS_KEY, []),
-      financialAccounts: loadStorage(FINANCIAL_ACCOUNTS_KEY, demoFinancialAccounts),
-      netWorthHistory: loadStorage(NET_WORTH_HISTORY_KEY, []),
-      investmentHistory: loadStorage(INVESTMENT_HISTORY_KEY, [])
-    };
-    await persistCloud(payload);
-    setInitialData(payload);
-  }
-
+  if (IS_DEV && !IS_TEST) return <FullScreenMessage title="Development aplinka užblokuota" text="Nustatykite testinio Supabase projekto URL."/>;
   if (!isSupabaseConfigured) return <SupabaseNotConfigured/>;
   if (loading) return <FullScreenMessage title="Jungiama prie duomenų bazės…" text="Prašome palaukti."/>;
   if (!session) return <AuthScreen/>;
   if (!household) return <HouseholdSetup email={session.user.email} error={setupError} onCreate={createHousehold} onJoin={joinHousehold} onSignOut={() => supabase.auth.signOut()}/>;
+  if (setupError && household) return <FullScreenMessage title="Duomenų įkėlimo klaida" text={setupError}/>;
   if (!initialData) return <FullScreenMessage title="Kraunami šeimos duomenys…" text="Prašome palaukti."/>;
 
   return <div>
     <div className="cloud-top-banner">
       <span><strong>{household.name}</strong> · kodas šeimos nariui: <code>{household.join_code}</code></span>
-      <button onClick={importLocalData}>Importuoti šios naršyklės duomenis</button>
+      {IS_TEST && <strong style={{color:"#92400e",background:"#fef3c7",padding:"8px 12px",borderRadius:8}}>DEVELOPMENT – TESTINĖ APLINKA</strong>}
     </div>
     <FinanceApp
+      key={household.id + session.user.id}
+      draftKey={`${STORAGE_PREFIX}draft:${household.id}:${session.user.id}`}
+      initialSync={initialSync}
       initialData={initialData}
       onPersist={persistCloud}
       userEmail={session.user.email}

@@ -1048,3 +1048,8 @@ input,select { transition:border-color .16s ease,box-shadow .16s ease,background
 @media (max-width: 1400px) { .metrics-grid.six { grid-template-columns:repeat(3,minmax(0,1fr)); } }
 @media (max-width: 900px) { .networth-change-strip { grid-template-columns:repeat(2,minmax(0,1fr)); } .metrics-grid.six { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width: 620px) { .networth-change-strip, .metrics-grid.six { grid-template-columns:1fr; } }
+
+.backup-panel { background: white; border: 1px solid #d5e0ec; border-radius: 16px; padding: 22px; margin: 18px 0; overflow-wrap: anywhere; }
+.backup-panel h2 { margin-top: 0; }
+.backup-panel input { max-width: 100%; }
+.backup-panel button:disabled { opacity: .5; cursor: not-allowed; }
