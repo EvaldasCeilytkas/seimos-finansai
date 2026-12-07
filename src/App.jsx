@@ -1131,8 +1131,7 @@ function AnalyticsCenter({ transactions, periodMode, year, month, periodRows, to
       return { label: `${MONTHS[d.getMonth()].slice(0,3)} ${String(d.getFullYear()).slice(2)}`, value };
     });
   }, [transactions, trendCategory, year, month]);
-  const activeTrendValues = categoryTrend12m.filter((row) => row.value > 0);
-  const trendAverage = activeTrendValues.length ? activeTrendValues.reduce((sum,row)=>sum+row.value,0) / activeTrendValues.length : 0;
+  const trendAverage = categoryTrend12m.length ? categoryTrend12m.reduce((sum,row)=>sum+row.value,0) / categoryTrend12m.length : 0;
 
   const title = periodMode === "year" ? `${year} metų analizė` : `${year} m. ${MONTHS[month].toLowerCase()} analizė`;
   const comparisonLabel = periodMode === "year" ? "palyginti su ankstesniais metais" : "palyginti su ankstesniu mėnesiu";
@@ -1240,7 +1239,7 @@ function AnalyticsCenter({ transactions, periodMode, year, month, periodRows, to
       </section>
 
       <section className="card category-trend-card">
-        <div className="card-header chart-filter-header"><div><p className="card-kicker">12 mėnesių tendencija</p><h2>Kategorijos išlaidų istorija</h2></div><div className="category-trend-controls"><select value={trendCategory} onChange={(e)=>setTrendCategory(e.target.value)}>{EXPENSE_CATEGORIES.map((category)=><option key={category} value={category}>{category}</option>)}</select><span>Aktyvių mėn. vidurkis <strong>{money(trendAverage)}</strong></span></div></div>
+        <div className="card-header chart-filter-header"><div><p className="card-kicker">12 mėnesių tendencija</p><h2>Kategorijos išlaidų istorija</h2></div><div className="category-trend-controls"><select value={trendCategory} onChange={(e)=>setTrendCategory(e.target.value)}>{EXPENSE_CATEGORIES.map((category)=><option key={category} value={category}>{category}</option>)}</select><span>12 mėn. vidurkis <strong>{money(trendAverage)}</strong></span></div></div>
         <div className="category-trend-chart"><ResponsiveContainer width="100%" height="100%"><BarChart data={categoryTrend12m}><CartesianGrid strokeDasharray="3 3" vertical={false}/><XAxis dataKey="label"/><YAxis/><Tooltip formatter={money}/><Bar dataKey="value" name={trendCategory} fill="#2563eb" radius={[7,7,0,0]}/></BarChart></ResponsiveContainer></div>
       </section>
 
