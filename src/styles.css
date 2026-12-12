@@ -1053,3 +1053,16 @@ input,select { transition:border-color .16s ease,box-shadow .16s ease,background
 .backup-panel h2 { margin-top: 0; }
 .backup-panel input { max-width: 100%; }
 .backup-panel button:disabled { opacity: .5; cursor: not-allowed; }
+
+/* V3.0.7 independent expense analysis */
+.custom-expense-analysis { display: grid; gap: 16px; min-width: 0; }
+.custom-expense-filters, .custom-expense-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; }
+.custom-expense-filters label { display: grid; gap: 6px; font-size: 13px; font-weight: 600; }
+.custom-expense-filters input, .custom-expense-filters select { width: 100%; min-width: 0; }
+.custom-expense-categories { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.custom-expense-categories button { border: 1px solid #dce3eb; border-radius: 9px; background: white; color: #334155; padding: 8px 12px; cursor: pointer; }
+.custom-expense-categories button.active { background: #2563eb; color: white; border-color: #2563eb; }
+.custom-expense-metrics > div { background: #f1f5f9; border-radius: 12px; padding: 14px; display: grid; gap: 5px; }
+.custom-expense-metrics strong { font-size: 21px; }
+@media(max-width: 850px) { .custom-expense-filters, .custom-expense-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+@media(max-width: 420px) { .custom-expense-filters, .custom-expense-metrics { grid-template-columns: 1fr; } }

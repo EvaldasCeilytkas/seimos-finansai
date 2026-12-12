@@ -665,7 +665,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut, draftKey, in
           <button className={`nav-item ${activePage === "settings" ? "active" : ""}`} onClick={() => setActivePage("settings")}>Nustatymai</button>
         </nav>
         <div className="sidebar-footer cloud-footer">
-          <span>V3.0.6 · Operacijų šablonai</span>
+          <span>V3.0.7 · Išplėstinė analitika</span>
           <span className={`cloud-status ${cloudStatus}`}>{cloudStatus === "saving" ? "Saugoma…" : cloudStatus === "conflict" ? "Sinchronizavimo konfliktas" : cloudStatus === "error" ? "Saugojimo klaida" : "Duomenys išsaugoti"}</span>
           <small>{userEmail}</small>
           <button onClick={() => { if (!pendingDraft && !outstanding.current && !blocked.current) onSignOut(); else window.alert("Pirmiausia atsisiųskite neišsaugotų duomenų kopiją ir atnaujinkite duomenis."); }}>Atsijungti</button>
@@ -817,6 +817,7 @@ function FinanceApp({ initialData, onPersist, userEmail, onSignOut, draftKey, in
 
         {activePage === "analytics" && (
           <AnalyticsCenter
+            financialAccounts={financialAccounts}
             transactions={transactions}
             periodMode={periodMode}
             year={selectedYear}
@@ -1057,7 +1058,63 @@ function Overview({ transactions, investments, investmentMonth, onInvestments, n
 }
 
 
-function AnalyticsCenter({ transactions, periodMode, year, month, periodRows, totals, yearlyData, categoryData }) {
+function CustomExpenseAnalysis({ transactions, financialAccounts, year, month }) {
+  const [from, setFrom] = useState(`${year}-01-01`);
+  const [to, setTo] = useState(() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; });
+  const [selected, setSelected] = useState([]);
+  const [person, setPerson] = useState('');
+  const [account, setAccount] = useState('');
+  const [limit, setLimit] = useState(50);
+  const expenses = useMemo(() => transactions.filter(t => t.type === 'expense'), [transactions]);
+  const options = [...new Set([...EXPENSE_CATEGORIES, ...expenses.map(t => t.category || 'Kita')])].sort((a,b)=>a.localeCompare(b,'lt'));
+  const accountKey = t => t.accountId || t.account || '';
+  const accountName = key => { const a = financialAccounts.find(a=>a.id===key); return a ? `${a.name} · ${a.owner}` : key || '—'; };
+  const accounts = [...new Set([...financialAccounts.map(a=>a.id), ...expenses.map(accountKey)].filter(Boolean))];
+  const valid = Boolean(from && to && from <= to);
+  const rows = useMemo(() => valid ? expenses.filter(t=>t.date>=from && t.date<=to && (!selected.length || selected.includes(t.category || 'Kita')) && (!person || t.person===person) && (!account || (t.accountId || t.account || '')===account)).sort((a,b)=>b.date.localeCompare(a.date)) : [], [expenses,valid,from,to,selected,person,account]);
+  useEffect(()=>setLimit(50),[from,to,selected,person,account]);
+  const total = rows.reduce((s,t)=>s+Number(t.amount||0),0);
+  const days = valid ? (Date.parse(to)-Date.parse(from))/86400000+1 : 0;
+  const monthly = useMemo(()=>{
+    if (!valid) return [];
+    const sums = new Map();
+    for (const t of rows) sums.set(ym(t.date),(sums.get(ym(t.date))||0)+Number(t.amount||0));
+    const result=[];
+    const d=new Date(`${from.slice(0,7)}-01T00:00:00Z`);
+    while(d.toISOString().slice(0,7)<=to.slice(0,7)) {
+      const key=d.toISOString().slice(0,7);
+      result.push({label:`${MONTH_SHORT[d.getUTCMonth()]} ${d.getUTCFullYear()}`,value:sums.get(key)||0});
+      d.setUTCMonth(d.getUTCMonth()+1);
+    }
+    return result;
+  },[rows,valid,from,to]);
+  function exportRows() {
+    const quote = v => { let s=String(v??''); if (/^[=+\-@\t\r]/.test(s)) s="'"+s; return '"'+s.replaceAll('"','""')+'"'; };
+    const data=[['Data','Kategorija','Aprašymas','Asmuo','Paskyra','Suma EUR'],...rows.map(t=>[t.date,t.category,t.description,t.person,accountName(accountKey(t)),Number(t.amount||0).toFixed(2).replace('.',',')])];
+    const url=URL.createObjectURL(new Blob(['\uFEFF'+data.map(r=>r.map(quote).join(';')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+    const a=document.createElement('a'); a.href=url; a.download=`islaidos-${from}-${to}.csv`; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+  return <section className="card custom-expense-analysis">
+    <div className="card-header"><div><p className="card-kicker">Laisvas laikotarpis</p><h2>Išlaidų analizė pagal pasirinktą laikotarpį</h2><p className="subtitle">Nepriklauso nuo bendro puslapio laikotarpio filtro.</p></div></div>
+    <div className="custom-expense-filters">
+      <label>Data nuo<input type="date" value={from} onChange={e=>setFrom(e.target.value)}/></label>
+      <label>Data iki<input type="date" value={to} onChange={e=>setTo(e.target.value)}/></label>
+      <label>Asmuo<select value={person} onChange={e=>setPerson(e.target.value)}><option value="">Visa šeima</option>{[...new Set([...people,...expenses.map(t=>t.person).filter(Boolean)])].map(p=><option key={p}>{p}</option>)}</select></label>
+      <label>Paskyra<select value={account} onChange={e=>setAccount(e.target.value)}><option value="">Visos paskyros</option>{accounts.map(a=><option key={a} value={a}>{accountName(a)}</option>)}</select></label>
+    </div>
+    <div className="custom-expense-categories"><strong>Kategorijos</strong><button type="button" className={!selected.length?'active':''} onClick={()=>setSelected([])}>Visos</button>{options.map(c=><button type="button" key={c} aria-pressed={selected.includes(c)} className={selected.includes(c)?'active':''} onClick={()=>setSelected(old=>old.includes(c)?old.filter(x=>x!==c):[...old,c])}>{c}</button>)}</div>
+    {!valid ? <p className="empty-state">Pasirinkite galiojantį datų intervalą.</p> : <>
+      <div className="custom-expense-metrics">{[['Bendra išlaidų suma',money(total)],['Vidurkis per mėnesį',money(total/monthly.length)],['Vidurkis per dieną',money(total/days)],['Operacijų skaičius',rows.length]].map(([label,value])=><div key={label}><small>{label}</small><strong>{value}</strong></div>)}</div>
+      <p className="subtitle">Mėnesio vidurkis – suma padalinta iš intervalo apimamų kalendorinių mėnesių, įskaitant nepilnus ir tuščius mėnesius.</p>
+      <div className="category-trend-chart"><ResponsiveContainer width="100%" height="100%"><BarChart data={monthly}><CartesianGrid strokeDasharray="3 3" vertical={false}/><XAxis dataKey="label"/><YAxis/><Tooltip formatter={money}/><Bar dataKey="value" name="Išlaidos" fill="#2563eb" radius={[7,7,0,0]}/></BarChart></ResponsiveContainer></div>
+      <div className="card-header"><h2>Atrinktos operacijos ({rows.length})</h2><button type="button" className="secondary-button" disabled={!rows.length} onClick={exportRows}><Download size={16}/> Eksportuoti CSV</button></div>
+      <div className="analytics-comparison-table-wrap"><table className="analytics-comparison-table"><thead><tr>{['Data','Kategorija','Aprašymas','Asmuo','Paskyra','Suma'].map(x=><th key={x}>{x}</th>)}</tr></thead><tbody>{rows.slice(0,limit).map((t,i)=><tr key={t.id||i}><td>{dateLt(t.date)}</td><td>{t.category}</td><td>{t.description}</td><td>{t.person}</td><td>{accountName(accountKey(t))}</td><td>{money(t.amount)}</td></tr>)}</tbody></table></div>
+      {!rows.length && <p className="empty-state">Pagal pasirinktus filtrus išlaidų nėra.</p>}{rows.length>limit && <button type="button" className="secondary-button" onClick={()=>setLimit(n=>n+50)}>Rodyti daugiau ({Math.min(limit,rows.length)} iš {rows.length})</button>}
+    </>}
+  </section>;
+}
+
+function AnalyticsCenter({ financialAccounts, transactions, periodMode, year, month, periodRows, totals, yearlyData, categoryData }) {
   const [expandedCategory, setExpandedCategory] = useState(null);
   const [categorySort, setCategorySort] = useState("amount");
   const [cashFlowRange, setCashFlowRange] = useState("12m");
@@ -1359,6 +1416,8 @@ function AnalyticsCenter({ transactions, periodMode, year, month, periodRows, to
           ) : <div className="empty-state">Pasirinktam laikotarpiui išlaidų nėra.</div>}
         </article>
       </section>
+
+      <CustomExpenseAnalysis transactions={transactions} financialAccounts={financialAccounts} year={year} month={month}/>
 
       <section className="card category-trend-card">
         <div className="card-header chart-filter-header"><div><p className="card-kicker">12 mėnesių tendencija</p><h2>Kategorijos išlaidų istorija</h2></div><div className="category-trend-controls"><select value={trendCategory} onChange={(e)=>setTrendCategory(e.target.value)}>{EXPENSE_CATEGORIES.map((category)=><option key={category} value={category}>{category}</option>)}</select><span>12 mėn. suma <strong>{money(trendTotal)}</strong></span><span title="Įtraukiami ir mėnesiai be išlaidų">12 mėn. vidurkis <strong>{money(trendAverage)}</strong></span></div></div>
@@ -2199,7 +2258,7 @@ function BackupSettings({payload, cloudStatus, onRestore, syncTime}) {
     <div className="backup-panel"><h2>Atkurti duomenis</h2><p>Pasirinkite šios sistemos JSON kopiją. Atkūrimas pakeičia visus duomenis, o ne juos sujungia.</p><label className="secondary-button" style={{display:"inline-block",cursor:"pointer"}}>Pasirinkti JSON failą<input type="file" accept=".json,application/json" disabled={busy} onChange={readFile} style={{position:"absolute",width:1,height:1,opacity:0}}/></label>
     {candidate && <div><h3>Importo peržiūra</h3>{backupKeys.map((k,i)=><p key={k}>{labels[i]}: {payload[k].length} → {candidate[k].length}</p>)}<button className="primary-button" disabled={busy || cloudStatus !== "saved"} onClick={restore}>{busy?"Atkuriama…":"Sukurti kopiją ir atkurti"}</button> <button disabled={busy} onClick={()=>setCandidate(null)}>Atšaukti</button></div>}
     {message && <p role="status">{message}</p>}</div>
-    <div className="backup-panel"><h2>Sistemos informacija</h2><p>Versija: V3.0.6</p><p>Aplinka: {IS_TEST?"Testinė aplinka":"Pagrindinė"}</p><p>Supabase: {import.meta.env.VITE_SUPABASE_URL}</p><p>Paskutinis serverio įrašas: {syncTime ? new Date(syncTime).toLocaleString("lt-LT") : "—"}</p><p>Paskutinis kopijos eksportas šiame lange: {backupTime ? new Date(backupTime).toLocaleString("lt-LT") : "—"}</p><p>Sinchronizavimas: {cloudStatus === "saved"?"Išsaugota":cloudStatus === "saving"?"Saugoma":"Klaida"}</p></div>
+    <div className="backup-panel"><h2>Sistemos informacija</h2><p>Versija: V3.0.7</p><p>Aplinka: {IS_TEST?"Testinė aplinka":"Pagrindinė"}</p><p>Supabase: {import.meta.env.VITE_SUPABASE_URL}</p><p>Paskutinis serverio įrašas: {syncTime ? new Date(syncTime).toLocaleString("lt-LT") : "—"}</p><p>Paskutinis kopijos eksportas šiame lange: {backupTime ? new Date(backupTime).toLocaleString("lt-LT") : "—"}</p><p>Sinchronizavimas: {cloudStatus === "saved"?"Išsaugota":cloudStatus === "saving"?"Saugoma":"Klaida"}</p></div>
   </section>;
 }
 
